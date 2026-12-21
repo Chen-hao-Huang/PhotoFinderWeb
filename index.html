@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15283b">
+<title>Photo Finder</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f5;color:#15283b;font:16px/1.45 system-ui,-apple-system,sans-serif}
+main{max-width:850px;margin:auto;padding:20px 16px 48px}header{padding:18px 0}h1{font-size:2rem;letter-spacing:-.06em;margin:0}h2{font-size:1.18rem;margin:0 0 10px}p{margin:6px 0 12px}.muted{color:#526579;font-size:.91rem}
+section{background:white;border:1px solid #d5dfe7;border-radius:18px;padding:16px;margin:0 0 14px;box-shadow:0 2px 8px #15283b09}
+button,.filelabel{font:600 15px system-ui;border:0;border-radius:10px;padding:11px 15px;background:#175b86;color:white;cursor:pointer;display:inline-block}
+button.secondary{background:#e3edf4;color:#164b70}button:disabled{opacity:.45;cursor:default}button:focus-visible,.filelabel:focus-within{outline:3px solid #e39427;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.filelabel input{position:absolute;width:1px;height:1px;opacity:0}
+.viewer{position:relative;border-radius:13px;overflow:hidden;background:#15283b;min-height:160px;aspect-ratio:4/3;display:grid;place-items:center;color:#c9d8e4;margin:10px 0}
+video,#cropCanvas{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}video{background:#101c29}#cropCanvas{touch-action:manipulation;cursor:crosshair}
+[hidden]{display:none!important}#message{min-height:1.5em}#results{display:grid;gap:10px}.result{display:flex;align-items:center;gap:12px;border:1px solid #d5dfe7;border-radius:12px;padding:10px;overflow-wrap:anywhere}
+.ar-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.ar-card{position:absolute;left:0;top:0;width:300px;height:210px;transform-origin:0 0}
+.ar-date{position:absolute;top:7px;left:7px;background:#15283be8;color:white;border-radius:5px;padding:5px 8px;font:600 13px system-ui;max-width:245px}
+.ar-thumb{position:absolute;right:7px;bottom:7px;width:76px;height:57px;object-fit:contain;background:#15283b;border:2px solid white;border-radius:5px}
+.result img{width:86px;height:76px;object-fit:contain;background:#edf2f5;border-radius:7px}.date{font-weight:700}.tag{font-size:.78rem;color:#526579}.notice{border-left:3px solid #d49439;padding-left:10px}
+@media(min-width:700px){.workspace{display:grid;grid-template-columns:1.25fr 1fr;gap:14px;align-items:start}.workspace section{margin:0 0 14px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Photo Finder</h1><p class="muted">Find the date of a printed photo by comparing it with your selected library photos.</p></header>
+<div class="workspace">
+<section>
+<h2>1. View the print</h2>
+<div class="viewer" id="viewer"><span id="placeholder">Camera preview</span><video id="video" autoplay muted playsinline hidden></video><canvas id="cropCanvas" hidden></canvas><div id="arLayer" class="ar-layer" hidden><div id="arCard" class="ar-card"><div id="arDate" class="ar-date"></div><img id="arThumb" class="ar-thumb" alt=""></div></div></div>
+<div class="row">
+<button id="camera">Start camera</button>
+<button id="crop" class="secondary" disabled>Mark corners</button>
+<button id="cancel" class="secondary" hidden>Cancel crop</button>
+</div>
+<p id="hint" class="muted">Start live scan and hold the whole print in view. The date and thumbnail appear on the print when a likely match is found. Mark corners if detection struggles.</p>
+<div class="row"><button id="scan" disabled>Start live scan</button><button id="resume" class="secondary" hidden>Return to live view</button></div>
+</section>
+<section>
+<h2>2. Choose library photos</h2>
+<p class="muted">Select photos from your iPhone or computer. You can add more in batches. Your browser only shares the files you select.</p>
+<div class="row">
+<label class="filelabel">Choose photos<input id="files" type="file" accept="image/*" multiple></label>
+<button id="clear" class="secondary" disabled>Clear library</button>
+</div>
+<p id="library" class="muted" role="status">No photos selected.</p>
+<p class="muted notice">Photos stay in this browser session. Dates appear when the selected file contains readable capture metadata.</p>
+</section>
+</div>
+<section>
+<h2>3. Possible matches</h2>
+<p id="message" class="muted" role="status" aria-live="polite">Choose photos and start the camera to begin.</p>
+<div id="results"></div>
+<p class="muted">Check the thumbnails to confirm the match. Similar photos can rank close together.</p>
+</section>
+<p class="muted">Camera access requires HTTPS or localhost. Keep this page open while scanning.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('cropCanvas');
+const N = 32;
+const sample = document.createElement('canvas'); sample.width = sample.height = N;
+const sctx = sample.getContext('2d', {willReadFrequently:true});
+let library = [], stream = null, scanning = false, timer = null, mode = 'live';
+let frozen = null, corners = [], fixed = null, busy = false, revision = 0;
+let tracked = null, overlayMatch = null, lastCompare = 0;
+function message(t){ $('message').textContent = t; }
+function controls(){
+  $('camera').textContent = stream ? 'Stop camera' : 'Start camera';
+  $('crop').disabled = !stream || mode === 'corners' || busy;
+  $('scan').disabled = !library.length || busy || mode === 'corners' || (mode === 'live' && !stream);
+  $('scan').textContent = scanning ? 'Pause scan' : mode === 'fixed' ? 'Compare crop' : 'Start live scan';
+  $('clear').disabled = !library.length || busy;
+  $('resume').hidden = mode === 'live';
+  $('cancel').hidden = mode !== 'corners';
+}
+function hideAR(){ $('arLayer').hidden=true; }
+function pause(){ scanning = false; clearTimeout(timer); timer = null; hideAR(); controls(); }
+function resetView(){
+  mode = 'live'; fixed = null; frozen = null; corners = [];
+  overlay.hidden = true; video.hidden = !stream; $('placeholder').hidden = !!stream;
+  $('hint').textContent = 'Start live scan and hold the whole print in view. The date and thumbnail appear on the print when a likely match is found. Mark corners if detection struggles.';
+  tracked=null; overlayMatch=null;
+  controls();
+}
+function stopCamera(){
+  pause(); if(stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null; resetView();
+}
+$('camera').onclick = async () => {
+  if(stream){ stopCamera(); message('Camera stopped.'); return; }
+  if(!navigator.mediaDevices?.getUserMedia){ message('Open this page over HTTPS or localhost to use the camera.'); return; }
+  $('camera').disabled = true;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280}},audio:false});
+    video.srcObject = stream; await video.play(); resetView();
+    message(library.length ? 'Ready to scan.' : 'Choose library photos to compare.');
+  } catch(e){ stopCamera(); message('Camera unavailable. Check browser permission and HTTPS.'); }
+  finally { $('camera').disabled = false; controls(); }
+};
+function tiffDate(b,base,end){
+  try{
+    const little=b.getUint16(base)===0x4949;
+    if(b.getUint16(base+2,little)!==42)return null;
+    function tag(offset,wanted){
+      const start=base+offset;
+      if(start<base || start+2>end)return null;
+      const count=b.getUint16(start,little);
+      for(let i=0;i<count;i++){
+        const p=start+2+12*i;if(p+12>end)break;
+        if(b.getUint16(p,little)!==wanted)continue;
+        const type=b.getUint16(p+2,little),n=b.getUint32(p+4,little);
+        if(type===4 && n===1)return b.getUint32(p+8,little);
+        if(type===2 && n>0 && n<128){
+          const s=n<=4?p+8:base+b.getUint32(p+8,little);
+          if(s<base || s+n>end)return null;
+          let value='';for(let j=0;j<n;j++){const c=b.getUint8(s+j);if(!c)break;value+=String.fromCharCode(c);}
+          return value;
+        }
+      }
+      return null;
+    }
+    const exif=tag(b.getUint32(base+4,little),0x8769);
+    const date=typeof exif==='number'?tag(exif,0x9003):null;
+    return typeof date==='string' && /^[0-9]{4}:[0-9]{2}:[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}/.test(date)?date:null;
+  }catch(e){return null;}
+}
+// Read EXIF items in HEIF containers when their location is supported.
+async function heifDate(file){
+  try{
+    const b=new DataView(await file.arrayBuffer());
+    const name=p=>String.fromCharCode(...Array.from({length:4},(_,i)=>b.getUint8(p+i)));
+    function boxes(start,end){
+      const list=[];
+      for(let p=start;p+8<=end;){
+        let size=b.getUint32(p),head=8;
+        if(size===1){if(p+16>end)break;size=Number(b.getBigUint64(p+8));head=16;}
+        if(size===0)size=end-p;
+        if(size<head || p+size>end)break;
+        list.push({type:name(p+4),start:p+head,end:p+size});p+=size;
+      }
+      return list;
+    }
+    const meta=boxes(0,b.byteLength).find(x=>x.type==='meta');if(!meta)return null;
+    const children=boxes(meta.start+4,meta.end);
+    const info=children.find(x=>x.type==='iinf'),loc=children.find(x=>x.type==='iloc');
+    if(!info||!loc)return null;
+    const version=b.getUint8(info.start);
+    const exifIds=new Set();
+    for(const item of boxes(info.start+(version===0?6:8),info.end)){
+      if(item.type!=='infe')continue;
+      const v=b.getUint8(item.start),p=item.start+4;
+      if(v===2 && name(p+4)==='Exif')exifIds.add(b.getUint16(p));
+      if(v===3 && name(p+6)==='Exif')exifIds.add(b.getUint32(p));
+    }
+    if(!exifIds.size)return null;
+    let p=loc.start;const v=b.getUint8(p);p+=4;if(v>2)return null;
+    const sizes=b.getUint8(p++),sizes2=b.getUint8(p++);
+    const offsetSize=sizes>>4,lengthSize=sizes&15,baseSize=sizes2>>4,indexSize=(v===1||v===2)?sizes2&15:0;
+    function read(n){
+      if(n>8 || p+n>loc.end)throw Error('Invalid location');
+      let value=0;for(let i=0;i<n;i++)value=value*256+b.getUint8(p++);return value;
+    }
+    const count=read(v<2?2:4);
+    for(let i=0;i<count;i++){
+      const id=read(v<2?2:4),method=v===1||v===2?read(2)&15:0;
+      const ref=read(2),base=read(baseSize),n=read(2);
+      for(let j=0;j<n;j++){
+        if((v===1||v===2)&&indexSize)read(indexSize);
+        const offset=read(offsetSize),length=read(lengthSize);
+        if(!exifIds.has(id)||ref!==0||j!==0)continue;
+        const idat=children.find(x=>x.type==='idat');
+        if(method!==0 && !(method===1 && idat))continue;
+        const start=(method===1?idat.start:0)+base+offset;
+        if(start<0 || start+4>b.byteLength || (length && start+length>b.byteLength))continue;
+        const tiff=start+4+b.getUint32(start);
+        const date=tiffDate(b,tiff,length?start+length:b.byteLength);
+        if(date)return date;
+      }
+    }
+  }catch(e){}
+  return null;
+}
+// Extract the original EXIF date from JPEG APP1 or a HEIF EXIF item.
+async function captureDate(file){
+  try{
+    const b = new DataView(await file.slice(0, 512 * 1024).arrayBuffer());
+    if(b.getUint16(0) !== 0xffd8) return b.byteLength>=12 && b.getUint32(4)===0x66747970 ? await heifDate(file) : null;
+    let p = 2;
+    while(p + 4 <= b.byteLength){
+      if(b.getUint8(p++) !== 0xff) break;
+      const marker = b.getUint8(p++);
+      if(marker === 0xda || marker === 0xd9) break;
+      const len = b.getUint16(p);
+      if(len < 2 || p + len > b.byteLength) break;
+      const end = p + len;
+      if(marker === 0xe1 && len >= 16 && b.getUint32(p+2) === 0x45786966 && b.getUint16(p+6) === 0){
+        const date=tiffDate(b,p+8,end);
+        if(date)return date;
+      }
+      p=end;
+    }
+  } catch(e) {}
+  return null;
+}
+function displayDate(date){
+  if(!date) return 'Capture date unavailable';
+  const [day,time]=date.split(' '), [y,m,d]=day.split(':');
+  const dt=new Date(+y,+m-1,+d);
+  if(!Number.isFinite(dt.getTime())) return date;
+  return dt.toLocaleDateString(undefined,{year:'numeric',month:'long',day:'numeric'})+' · '+time;
+}
+function loadImage(file){
+  return new Promise((resolve,reject)=>{
+    const url=URL.createObjectURL(file), img=new Image();
+    img.onload=()=>{URL.revokeObjectURL(url);resolve(img);};
+    img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('Unsupported image'));};
+    img.src=url;
+  });
+}
+// Compare normalized luminance, local edges and average color at a fixed grid size.
+function feature(source, rotation=0){
+  sctx.setTransform(1,0,0,1,0,0); sctx.clearRect(0,0,N,N);
+  sctx.fillStyle='#fff'; sctx.fillRect(0,0,N,N);
+  sctx.translate(N/2,N/2); sctx.rotate(rotation*Math.PI/2);
+  sctx.drawImage(source,-N/2,-N/2,N,N);
+  sctx.setTransform(1,0,0,1,0,0);
+  const pixels=sctx.getImageData(0,0,N,N).data, gray=new Float32Array(N*N);
+  let mean=0; const color=[0,0,0];
+  for(let i=0;i<N*N;i++){
+    const j=i*4; gray[i]=.299*pixels[j]+.587*pixels[j+1]+.114*pixels[j+2];
+    mean+=gray[i]; for(let k=0;k<3;k++)color[k]+=pixels[j+k]/(N*N);
+  }
+  mean/=N*N; let variance=0;
+  for(const v of gray)variance+=(v-mean)*(v-mean);
+  const sd=Math.max(12,Math.sqrt(variance/(N*N)));
+  for(let i=0;i<gray.length;i++)gray[i]=(gray[i]-mean)/sd;
+  const edges=new Float32Array(N*N*2);
+  for(let y=0;y<N-1;y++)for(let x=0;x<N-1;x++){
+    const i=y*N+x; edges[2*i]=gray[i+1]-gray[i]; edges[2*i+1]=gray[i+N]-gray[i];
+  }
+  return {gray,edges,color};
+}
+function distance(a,b){
+  let g=0,e=0,c=0;
+  for(let i=0;i<a.gray.length;i++) g+=Math.min(3,Math.abs(a.gray[i]-b.gray[i]));
+  for(let i=0;i<a.edges.length;i++) e+=Math.min(3,Math.abs(a.edges[i]-b.edges[i]));
+  for(let i=0;i<3;i++)c+=Math.abs(a.color[i]-b.color[i])/255;
+  return .62*g/(N*N)+.30*e/(2*N*N)+.08*c/3;
+}
+function thumb(img){
+  const c=document.createElement('canvas'); c.width=160; c.height=160;
+  const ctx=c.getContext('2d'), w=img.naturalWidth,h=img.naturalHeight,scale=Math.min(160/w,160/h);
+  ctx.fillStyle='#edf2f5';ctx.fillRect(0,0,160,160);
+  ctx.drawImage(img,(160-w*scale)/2,(160-h*scale)/2,w*scale,h*scale);
+  return c.toDataURL('image/jpeg',.8);
+}
+$('files').onchange = async e => {
+  const files=Array.from(e.target.files); e.target.value='';
+  if(!files.length)return;
+  pause(); busy=true; controls(); $('files').disabled=true;
+  let failed=0, added=0;
+  for(let i=0;i<files.length;i++){
+    $('library').textContent='Preparing '+(i+1)+' of '+files.length+'…';
+    try{
+      const file=files[i], key=file.name+'|'+file.size+'|'+file.lastModified;
+      if(library.some(item=>item.key===key)) continue;
+      const img=await loadImage(file), date=await captureDate(file);
+      library.push({key,name:file.name,date,feature:feature(img),thumb:thumb(img)}); added++;
+    }catch(err){failed++;}
+    if(i%10===0)await new Promise(r=>setTimeout(r,0));
+  }
+  revision++; busy=false; $('files').disabled=false;
+  $('library').textContent=library.length+' photos ready. Added '+added+'.'+(failed?' Could not open '+failed+'.':'');
+  controls(); message('Library ready. Start scanning or compare a marked crop.');
+};
+$('clear').onclick=()=>{
+  pause(); library=[]; revision++; $('library').textContent='No photos selected.';
+  $('results').replaceChildren(); message('Library cleared.'); controls();
+};
+function compare(source){
+  if(!library.length)return;
+  const queries=[0,1,2,3].map(r=>feature(source,r));
+  const ranked=library.map(item=>({item,score:Math.min(...queries.map(q=>distance(q,item.feature)))}))
+    .sort((a,b)=>a.score-b.score).slice(0,5);
+  const root=$('results'); root.replaceChildren();
+  for(const {item} of ranked){
+    const row=document.createElement('div'); row.className='result';
+    const img=document.createElement('img'); img.src=item.thumb;img.alt='Library photo thumbnail';
+    const info=document.createElement('div'), date=document.createElement('div'), name=document.createElement('div');
+    date.className='date'; date.textContent=displayDate(item.date);
+    name.className='tag';name.textContent=item.name;
+    info.append(date,name);row.append(img,info);root.append(row);
+  }
+  message('Closest '+ranked.length+' candidate'+(ranked.length===1?'':'s')+' shown. Confirm visually.');
+  return ranked[0];
+}
+// Find a high-contrast quadrilateral using oriented edges and a line transform.
+const detector=document.createElement('canvas');
+const dctx=detector.getContext('2d',{willReadFrequently:true});
+function detectPrint(source){
+  const sw=source.videoWidth||source.width,sh=source.videoHeight||source.height;
+  if(!sw||!sh)return null;
+  const scale=Math.min(1,280/Math.max(sw,sh));
+  const w=Math.round(sw*scale),h=Math.round(sh*scale);
+  if(detector.width!==w||detector.height!==h){detector.width=w;detector.height=h;}
+  dctx.drawImage(source,0,0,w,h);
+  const rgba=dctx.getImageData(0,0,w,h).data,gray=new Float32Array(w*h);
+  for(let i=0;i<gray.length;i++)gray[i]=.299*rgba[4*i]+.587*rgba[4*i+1]+.114*rgba[4*i+2];
+  const mag=new Float32Array(w*h),gx=new Float32Array(w*h),gy=new Float32Array(w*h);
+  let sum=0;
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
+    const i=y*w+x;
+    gx[i]=gray[i+1]-gray[i-1];gy[i]=gray[i+w]-gray[i-w];
+    mag[i]=Math.hypot(gx[i],gy[i]);sum+=mag[i];
+  }
+  const threshold=Math.max(22,1.65*sum/(w*h));
+  const bins=90,R=Math.ceil(Math.hypot(w,h)),stride=2*R+1;
+  const votes=new Float32Array(bins*stride);
+  const cos=Array.from({length:bins},(_,i)=>Math.cos(i*Math.PI/bins));
+  const sin=Array.from({length:bins},(_,i)=>Math.sin(i*Math.PI/bins));
+  for(let y=2;y<h-2;y+=2)for(let x=2;x<w-2;x+=2){
+    const i=y*w+x;if(mag[i]<threshold)continue;
+    let a=Math.atan2(gy[i],gx[i]);if(a<0)a+=Math.PI;if(a>=Math.PI)a-=Math.PI;
+    const center=Math.round(a*bins/Math.PI);
+    for(let k=-3;k<=3;k++){
+      const t=(center+k+bins)%bins,r=Math.round(x*cos[t]+y*sin[t])+R;
+      if(r>=0&&r<stride)votes[t*stride+r]+=Math.min(mag[i],120)/120;
+    }
+  }
+  const peaks=[];
+  for(let t=0;t<bins;t++)for(let r=1;r<stride-1;r++){
+    const v=votes[t*stride+r];
+    if(v>3 && v>=votes[t*stride+r-1] && v>=votes[t*stride+r+1])peaks.push({t,r:r-R,v});
+  }
+  peaks.sort((a,b)=>b.v-a.v);
+  const lines=[];
+  function angle(a,b){const d=Math.abs(a.t-b.t)*Math.PI/bins;return Math.min(d,Math.PI-d);}
+  for(const p of peaks){
+    if(lines.some(q=>angle(p,q)<.09 && Math.abs(p.r-(Math.abs(p.t-q.t)>bins/2?-q.r:q.r))<7))continue;
+    lines.push(p);if(lines.length===20)break;
+  }
+  const pairs=[];
+  for(let i=0;i<lines.length;i++)for(let j=i+1;j<lines.length;j++){
+    const a=lines[i],b=lines[j];
+    const sep=Math.abs(a.r-(Math.abs(a.t-b.t)>bins/2?-b.r:b.r));
+    if(angle(a,b)<.43 && sep>Math.min(w,h)*.16)pairs.push([a,b]);
+  }
+  function intersect(a,b){
+    const det=cos[a.t]*sin[b.t]-sin[a.t]*cos[b.t];
+    if(Math.abs(det)<.35)return null;
+    return {x:(a.r*sin[b.t]-sin[a.t]*b.r)/det,y:(cos[a.t]*b.r-a.r*cos[b.t])/det};
+  }
+  function support(a,b){
+    let hits=0;
+    for(let i=1;i<20;i++){
+      const x=Math.round(a.x+(b.x-a.x)*i/20),y=Math.round(a.y+(b.y-a.y)*i/20);
+      let m=0;
+      for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){
+        const xx=x+dx,yy=y+dy;if(xx>=0&&xx<w&&yy>=0&&yy<h)m=Math.max(m,mag[yy*w+xx]);
+      }
+      if(m>=threshold)hits++;
+    }
+    return hits/19;
+  }
+  let best=null,bestScore=0;
+  for(let i=0;i<pairs.length;i++)for(let j=i+1;j<pairs.length;j++){
+    const [a,b]=pairs[i],[c,d]=pairs[j];
+    if(angle(a,c)<.75)continue;
+    const q=[intersect(a,c),intersect(a,d),intersect(b,d),intersect(b,c)];
+    if(q.some(p=>!p||p.x<0||p.y<0||p.x>=w||p.y>=h))continue;
+    const cx=q.reduce((s,p)=>s+p.x,0)/4,cy=q.reduce((s,p)=>s+p.y,0)/4;
+    q.sort((p,r)=>Math.atan2(p.y-cy,p.x-cx)-Math.atan2(r.y-cy,r.x-cx));
+    let area=0,sign=0,convex=true;
+    for(let k=0;k<4;k++){
+      const p=q[k],r=q[(k+1)%4],s=q[(k+2)%4];
+      area+=p.x*r.y-r.x*p.y;
+      const cross=(r.x-p.x)*(s.y-r.y)-(r.y-p.y)*(s.x-r.x);
+      if(k===0)sign=Math.sign(cross);else if(Math.sign(cross)!==sign)convex=false;
+    }
+    area=Math.abs(area)/2/(w*h);
+    if(!convex||area<.10||area>.94)continue;
+    const edges=q.map((p,k)=>support(p,q[(k+1)%4]));
+    if(Math.min(...edges)<.32)continue;
+    const score=edges.reduce((s,v)=>s+v,0)/4+Math.min(area,.65)*.24;
+    if(score>bestScore){bestScore=score;best=q;}
+  }
+  if(!best)return null;
+  let first=0;
+  for(let i=1;i<4;i++)if(best[i].x+best[i].y<best[first].x+best[first].y)first=i;
+  return Array.from({length:4},(_,i)=>({x:best[(first+i)%4].x*sw/w,y:best[(first+i)%4].y*sh/h}));
+}
+function blendQuad(previous,current){
+  if(!previous)return current;
+  let offset=0,min=Infinity;
+  for(let r=0;r<4;r++){
+    const d=current.reduce((s,p,i)=>s+Math.hypot(p.x-previous[(i+r)%4].x,p.y-previous[(i+r)%4].y),0);
+    if(d<min){min=d;offset=r;}
+  }
+  return previous.map((p,i)=>({x:.35*p.x+.65*current[(i-offset+4)%4].x,y:.35*p.y+.65*current[(i-offset+4)%4].y}));
+}
+function showAR(quad,item){
+  const box=$('viewer').getBoundingClientRect(),sw=video.videoWidth,sh=video.videoHeight;
+  if(!sw||!sh)return;
+  const scale=Math.min(box.width/sw,box.height/sh),ox=(box.width-sw*scale)/2,oy=(box.height-sh*scale)/2;
+  placeAR(quad.map(p=>({x:ox+p.x*scale,y:oy+p.y*scale})),item);
+}
+function placeAR(quad,item){
+  const h=homography(quad),W=300,H=210;
+  $('arCard').style.transform='matrix3d('+[
+    h[0]/W,h[3]/W,0,h[6]/W,
+    h[1]/H,h[4]/H,0,h[7]/H,
+    0,0,1,0,h[2],h[5],0,1
+  ].join(',')+')';
+  $('arDate').textContent=item.date?displayDate(item.date).split(' · ')[0]:'Date unavailable';
+  $('arThumb').src=item.thumb;$('arLayer').hidden=false;
+}
+function showFixedAR(item){
+  const box=$('viewer').getBoundingClientRect(),w=overlay.width,h=overlay.height;
+  const scale=Math.min(box.width/w,box.height/h),x=(box.width-w*scale)/2,y=(box.height-h*scale)/2;
+  placeAR([{x,y},{x:x+w*scale,y},{x:x+w*scale,y:y+h*scale},{x,y:y+h*scale}],item);
+}
+function tick(){
+  if(!scanning)return;
+  try{
+    if(mode==='fixed' && fixed){
+      const best=compare(fixed);pause();
+      if(best && best.score<.78)showFixedAR(best.item);
+      return;
+    }
+    if(video.readyState>=2 && video.videoWidth){
+      const quad=detectPrint(video);
+      if(quad){
+        tracked=blendQuad(tracked,quad);
+        if(Date.now()-lastCompare>1800 || !overlayMatch){
+          const best=compare(rectify(video,quad));
+          overlayMatch=best && best.score<0.78 ? best.item : null;
+          lastCompare=Date.now();
+        }
+        if(overlayMatch) showAR(tracked,overlayMatch); else hideAR();
+      }else{
+        tracked=null; overlayMatch=null; hideAR();
+        message('Looking for the printed photo’s edges…');
+      }
+    }
+  }catch(e){message('Could not read this camera frame.');}
+  if(scanning) timer=setTimeout(tick,550);
+}
+$('scan').onclick=()=>{
+  if(scanning){pause();return;}
+  scanning=true;tracked=null;overlayMatch=null;lastCompare=0;controls();tick();
+};
+// Freeze a frame and let the user tap the print corners clockwise.
+$('crop').onclick=()=>{
+  if(!stream || !video.videoWidth)return;
+  pause(); frozen=document.createElement('canvas'); frozen.width=video.videoWidth; frozen.height=video.videoHeight;
+  frozen.getContext('2d').drawImage(video,0,0); corners=[];mode='corners';
+  overlay.width=frozen.width; overlay.height=frozen.height;
+  video.hidden=true;overlay.hidden=false; drawCorners();
+  $('hint').textContent='Tap the top-left, top-right, bottom-right, then bottom-left corners of the printed photo.';
+  controls();
+};
+function drawCorners(){
+  const ctx=overlay.getContext('2d');ctx.drawImage(frozen,0,0);
+  const radius=Math.max(8,overlay.width/70);
+  ctx.strokeStyle='#00df9b';ctx.fillStyle='#00df9b';ctx.lineWidth=radius/3;
+  ctx.beginPath();corners.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke();
+  for(const p of corners){ctx.beginPath();ctx.arc(p.x,p.y,radius,0,2*Math.PI);ctx.fill();}
+}
+overlay.onclick=e=>{
+  if(mode!=='corners')return;
+  const rect=overlay.getBoundingClientRect(), scale=Math.min(rect.width/overlay.width,rect.height/overlay.height);
+  const x=(e.clientX-rect.left-(rect.width-overlay.width*scale)/2)/scale;
+  const y=(e.clientY-rect.top-(rect.height-overlay.height*scale)/2)/scale;
+  if(x<0||y<0||x>=overlay.width||y>=overlay.height)return;
+  corners.push({x,y});drawCorners();
+  if(corners.length===4){
+    try{
+      fixed=rectify(frozen,corners); mode='fixed'; overlay.width=fixed.width;overlay.height=fixed.height;
+      overlay.getContext('2d').drawImage(fixed,0,0);
+      $('hint').textContent='Crop ready. Compare it with your selected photos.';
+      controls();
+      if(library.length){
+        const best=compare(fixed);
+        if(best && best.score<.78)showFixedAR(best.item);
+      }
+    }catch(err){corners=[];drawCorners();$('hint').textContent='Corners could not be mapped. Try four distinct corners around the print.';}
+  }
+};
+// Project the unit square onto the tapped quadrilateral.
+function homography(pts){
+  let rows=[];
+  [[0,0],[1,0],[1,1],[0,1]].forEach(([u,v],i)=>{
+    const {x,y}=pts[i];
+    rows.push([u,v,1,0,0,0,-u*x,-v*x,x],[0,0,0,u,v,1,-u*y,-v*y,y]);
+  });
+  for(let col=0;col<8;col++){
+    let pivot=col;for(let r=col+1;r<8;r++)if(Math.abs(rows[r][col])>Math.abs(rows[pivot][col]))pivot=r;
+    if(Math.abs(rows[pivot][col])<1e-8)throw Error('Invalid corners');
+    [rows[col],rows[pivot]]=[rows[pivot],rows[col]];
+    const div=rows[col][col];for(let j=col;j<=8;j++)rows[col][j]/=div;
+    for(let r=0;r<8;r++)if(r!==col){const f=rows[r][col];for(let j=col;j<=8;j++)rows[r][j]-=f*rows[col][j];}
+  }
+  return rows.map(r=>r[8]);
+}
+function rectify(src,pts){
+  const h=homography(pts), out=document.createElement('canvas');out.width=out.height=256;
+  const ctx=out.getContext('2d'), data=ctx.createImageData(256,256);
+  const sw=src.videoWidth||src.width,sh=src.videoHeight||src.height;
+  const copy=document.createElement('canvas');copy.width=sw;copy.height=sh;
+  const copyCtx=copy.getContext('2d',{willReadFrequently:true});copyCtx.drawImage(src,0,0);
+  const input=copyCtx.getImageData(0,0,sw,sh).data;
+  for(let y=0;y<256;y++)for(let x=0;x<256;x++){
+    const u=x/255,v=y/255,d=h[6]*u+h[7]*v+1;
+    const sx=(h[0]*u+h[1]*v+h[2])/d,sy=(h[3]*u+h[4]*v+h[5])/d;
+    const px=Math.max(0,Math.min(sw-1,Math.round(sx))),py=Math.max(0,Math.min(sh-1,Math.round(sy)));
+    const a=(py*sw+px)*4,b=(y*256+x)*4;
+    for(let k=0;k<4;k++)data.data[b+k]=input[a+k];
+  }
+  ctx.putImageData(data,0,0);return out;
+}
+$('cancel').onclick=()=>{pause();resetView();};
+$('resume').onclick=()=>{pause();resetView();};
+document.addEventListener('visibilitychange',()=>{if(document.hidden && stream)stopCamera();});
+window.addEventListener('pagehide',stopCamera);
+controls();
+</script>
+</body>
+</html>
